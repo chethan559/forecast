@@ -353,3 +353,51 @@ prepare|backtest|freeze|test`, then `python -m src.report_generalisation`. Repor
   - Full-catalogue training memory.
 - **Did transfer:** model and features with no retuning, the cap, conformal coverage (same top-1%
   over-coverage), and the holiday-fold rule.
+
+## 2026-12-08: Stage 4, steady-series hybrid on v1.0 (post-processing only)
+
+**What:** `python -m src.experiment_improve --stage hybrid --candidate v1.0`. Reuses the saved v1.0 forecasts
+(`outputs/improve/runs/v1.0/`), so nothing is retrained. For series that are smooth AND in the top 10% by volume
+at the origin (data <= origin only): p50 = w × engine + (1 − w) × moving_avg_13. p10 and p90 shift by the same
+amount. Tested w = 0.5 and w = 0.7. Model, features and the hybrid definition are unchanged. VN1 Phase 2 and the
+M5 sealed weeks were not read.
+
+| candidate | VN1 mean | M5 mean | VN1 80% cov | M5 80% cov | B | C | D | E | F1 | F2 | F3 | F4 | keep |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| v1.0 | 0.4958 | 0.5230 | 77.3% | 80.9% | 0.4904 | 0.4478 | 0.4739 | 0.5712 | 0.5112 | 0.5712 | 0.4886 | 0.5209 | (ref) |
+| v1.0+hybrid_w0.5 | 0.4946 | **0.5095** | 77.2% | 80.7% | 0.4950 | 0.4535 | 0.4703 | **0.5595** | 0.5105 | **0.5573** | **0.4769** | **0.4933** | ✅ |
+| v1.0+hybrid_w0.7 | **0.4931** | 0.5141 | 77.2% | 80.8% | 0.4903 | 0.4496 | 0.4709 | 0.5617 | 0.5102 | 0.5624 | 0.4807 | 0.5030 | ✅ |
+
+- **Series touched (`hybrid_series`):** VN1 B 736, C 795, D 858, E 950. M5 F1 599, F2 596, F3 598, F4 618
+  (out of 7,000 sampled). The same for both weights.
+- **Keep rule:** both weights pass. Each lowers the VN1 B–E mean and the M5 F1–F4 mean, and coverage stays
+  ≥ 75% on both datasets (the drop is 0.1–0.2 pp).
+- **Size of the gain:**
+  - VN1: small, −0.0012 (w0.5) and −0.0027 (w0.7). Mixed by fold: at w0.5, B and C get worse and D and E
+    get better.
+  - M5: clear, −0.0135 (w0.5) and −0.0089 (w0.7). Every fold improves at both weights.
+- **Where the gain comes from (on the touched series only):**
+
+| | fold | v1.0 bias | w0.5 bias | w0.7 bias | v1.0 WAPE | w0.5 WAPE | w0.7 WAPE |
+|---|---|---|---|---|---|---|---|
+| M5 | F1 | −0.9% | +0.7% | +0.1% | 0.377 | 0.391 | 0.384 |
+| M5 | F2 | −10.8% | −7.9% | −9.0% | 0.360 | 0.358 | 0.357 |
+| M5 | F3 | −0.7% | +2.8% | +1.4% | 0.322 | 0.331 | 0.325 |
+| M5 | F4 | −7.4% | −0.6% | −3.3% | 0.349 | 0.355 | 0.349 |
+| VN1 | B | +0.7% | +3.8% | +2.6% | 0.294 | 0.333 | 0.312 |
+| VN1 | C | +0.7% | +0.6% | +0.6% | 0.289 | 0.297 | 0.291 |
+| VN1 | D | +2.6% | +2.9% | +2.8% | 0.315 | 0.313 | 0.313 |
+| VN1 | E | +3.8% | +1.4% | +2.3% | 0.369 | 0.374 | 0.368 |
+
+  - **M5 bias:** it improves where v1.0 under-forecast most (F2 −10.8% → −7.9%, F4 −7.4% → −0.6% at w0.5).
+    F1 and F3 started near zero and now slightly over-forecast.
+  - **WAPE:** about flat, or a little worse, on the touched series.
+  - **Reading:** the hybrid mostly acts as a partial correction for M5's growth under-forecast on its
+    biggest series. It does not make per-series forecasts more accurate. A lagging moving average fixes the
+    level only when v1.0 is too low.
+- **Decision:** both weights meet the keep rule.
+  - **w = 0.5** has the larger combined gain (−0.0147 vs −0.0116 summed over the two dataset means). But its
+    VN1 gain is the smaller one, and it is mixed by fold.
+  - **w = 0.7** is the safer choice on VN1.
+  - Not yet adopted in the frozen config. That needs a separate decision, because the M5 gain is mostly a bias
+    effect and may overlap with any explicit growth or bias fix.
