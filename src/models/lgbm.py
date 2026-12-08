@@ -12,8 +12,26 @@ def select_features(features: list[str], use_ids: bool, id_features=()) -> list[
     return list(features) if use_ids else [f for f in features if f not in set(id_features)]
 
 
+def dataset(train: pd.DataFrame, features: list[str], weight_by_scale: bool = True, params: dict | None = None) -> lgb.Dataset:
+    """Binned training set (label = scaled target, weight = scale). Build once, reuse for several fits."""
+    train = train[train["target"].notna()]
+    weight = train["scale"].astype(float) if weight_by_scale else None
+    return lgb.Dataset(train[features], label=train["target"].astype(float), weight=weight, free_raw_data=True,
+                       params=params)
+
+
+def best_rounds(ds: lgb.Dataset, train_idx, valid_idx, params: dict, max_rounds: int, patience: int) -> int:
+    """Early stopping on an inner time split of the training rows (weighted L1 = absolute error in units)."""
+    ds.construct()
+    dtr, dva = ds.subset(np.asarray(train_idx)), ds.subset(np.asarray(valid_idx))
+    p = {**params, "metric": "l1"}
+    b = lgb.train(p, dtr, num_boost_round=max_rounds, valid_sets=[dva],
+                  callbacks=[lgb.early_stopping(patience, verbose=False)])
+    return int(b.best_iteration or max_rounds)
+
+
 def fit(train: pd.DataFrame, features: list[str], params: dict, weight_by_scale: bool = True,
-        clip_target: float | None = None) -> lgb.Booster:
+        clip_target: float | None = None, num_boost_round: int = 100) -> lgb.Booster:
     """weight_by_scale: weight each row by its series scale, so the loss counts units the way the
     VN1 score does (a 1,000/week series matters more than a 1/week one).
     clip_target: cap the scaled target (limits rows where a near-zero scale inflates it)."""
@@ -23,7 +41,7 @@ def fit(train: pd.DataFrame, features: list[str], params: dict, weight_by_scale:
         label = label.clip(upper=clip_target)
     weight = train["scale"].astype(float) if weight_by_scale else None
     ds = lgb.Dataset(train[features], label=label, weight=weight, free_raw_data=True)
-    return lgb.train(params, ds)  # default 100 rounds, default learning rate / leaves
+    return lgb.train(params, ds, num_boost_round=num_boost_round)  # VN1 v1.0: 100 rounds, default rate / leaves
 
 
 def predict(model: lgb.Booster, valid: pd.DataFrame, features: list[str]) -> pd.DataFrame:

@@ -34,7 +34,7 @@ from src.models import lgbm
 from src.models.postprocess import cap_forecasts
 from src.schema import validate
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 WEEK = pd.Timedelta(weeks=1)
 INTERVAL_METHODS = ("conformal", "quantile_lgbm")
 MIN_GROUP_ROWS = 200  # conformal groups smaller than this fall back to horizon-only, then global
@@ -81,24 +81,108 @@ class Model:
     cfg: dict = field(default_factory=dict)
 
 
-def _train_boosters(cache, origins, T, cfg, weekly, quantiles: bool) -> tuple[dict, list, dict, int]:
-    """Point model (+ optional quantile models) on training origins whose targets are all <= T."""
+def _training_frame(cache, origins, T, cfg, weekly) -> tuple[pd.DataFrame, list, dict]:
+    """Scaled training rows (targets <= T, rows crossing a level shift dropped), feature list, categories.
+    Keeps the `origin` column (used for the early-stopping split; never a feature)."""
     train = load_origins(cache, origins)
     if cfg["level_shift"].get("restart_after_shift"):
         train = drop_rows_crossing_shift(train, group_shift_dates_upto(weekly, T, cfg))
     if len(train) and train["target_date"].max() > T:
         raise AssertionError("a training target falls after the training cut-off")
-    train = train.drop(columns=[c for c in ["unique_id", "origin", cfg["dataset"].get("item_column")] if c and c in train])
+    train = train.drop(columns=[c for c in ["unique_id", cfg["dataset"].get("item_column")] if c and c in train])
     train = apply_scaling(train, cfg, keep_raw=False)
     cats = set_categories(train, cfg)
     feats = lgbm.select_features(model_features(cfg), cfg["lgbm"]["use_ids"], id_features(cfg))
-    boosters = {"p50": lgbm.fit(train, feats, cfg["lgbm"]["params"], weight_by_scale=cfg["lgbm"]["weight_by_scale"])}
+    return train[train["target"].notna()].reset_index(drop=True), feats, cats
+
+
+def early_stopping_split(origin: pd.Series, T, cfg: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Inner time split of the training rows. Validation: origins whose targets are the last
+    `valid_weeks` + 12 weeks before T; fit part: origins whose targets end before those start (no overlap)."""
+    es = cfg["lgbm"]["early_stopping"]
+    h = max(cfg["features"]["horizons"])
+    T = pd.Timestamp(T)
+    o = pd.to_datetime(origin)
+    valid = (o > T - (h + es["valid_weeks"]) * WEEK) & (o <= T - h * WEEK)
+    fit_part = o <= T - (2 * h + es["valid_weeks"]) * WEEK
+    return np.flatnonzero(fit_part.to_numpy()), np.flatnonzero(valid.to_numpy())
+
+
+def point_rounds(train: pd.DataFrame, feats, cfg: dict, T, ds=None) -> int:
+    """Boosting rounds for the point model: fixed (lgbm.num_boost_round, default 100) or early stopping."""
+    L = cfg["lgbm"]
+    es = L.get("early_stopping") or {}
+    if not es.get("enabled"):
+        return int(L.get("num_boost_round", 100))
+    fit_idx, valid_idx = early_stopping_split(train["origin"], T, cfg)
+    if len(fit_idx) == 0 or len(valid_idx) == 0:
+        return int(L.get("num_boost_round", 100))
+    ds = ds if ds is not None else lgbm.dataset(train, feats, L["weight_by_scale"], _dataset_params(cfg))
+    return lgbm.best_rounds(ds, fit_idx, valid_idx, L["params"], es["max_rounds"], es["patience"])
+
+
+def _dataset_params(cfg: dict) -> dict | None:
+    return {"feature_pre_filter": False} if (cfg["lgbm"].get("early_stopping") or {}).get("enabled") else None
+
+
+def point_boosters(train: pd.DataFrame, feats, cfg: dict, T) -> dict:
+    """{"p50": booster} or a seed ensemble {"p50", "p50_s1", ...} (predictions are averaged)."""
+    L = cfg["lgbm"]
+    seeds = L.get("seeds")
+    if not seeds and not (L.get("early_stopping") or {}).get("enabled") and "num_boost_round" not in L:
+        return {"p50": lgbm.fit(train, feats, L["params"], weight_by_scale=L["weight_by_scale"])}  # v1.0 path
+    ds = lgbm.dataset(train, feats, L["weight_by_scale"], _dataset_params(cfg))
+    rounds = point_rounds(train, feats, cfg, T, ds)
+    out = {}
+    for i, s in enumerate(seeds or [None]):
+        params = L["params"] if s is None else {**L["params"], "bagging_seed": s, "feature_fraction_seed": s}
+        out["p50" if i == 0 else f"p50_s{i}"] = lgb.train(params, ds, num_boost_round=rounds)
+    return out
+
+
+def _train_boosters(cache, origins, T, cfg, weekly, quantiles: bool) -> tuple[dict, list, dict, int]:
+    """Point model (+ optional quantile models) on training origins whose targets are all <= T."""
+    train, feats, cats = _training_frame(cache, origins, T, cfg, weekly)
+    boosters = point_boosters(train, feats, cfg, T)
     if quantiles:
         iv = cfg["intervals"]
         for key, alpha in [("q_lo", iv["lower"]), ("q_hi", iv["upper"])]:
             params = {**cfg["lgbm"]["params"], "objective": "quantile", "alpha": alpha}
             boosters[key] = lgbm.fit(train, feats, params, weight_by_scale=False)  # every series-week counts once
     return boosters, feats, cats, int(train["target"].notna().sum())
+
+
+def point_raw(boosters: dict, X: pd.DataFrame) -> np.ndarray:
+    """Scaled point prediction: one booster, or the mean of a seed ensemble (each clipped at 0)."""
+    keys = [k for k in boosters if k == "p50" or k.startswith("p50_s")]
+    preds = [np.clip(boosters[k].predict(X), 0, None) for k in keys]
+    return preds[0] if len(preds) == 1 else np.mean(preds, axis=0)
+
+
+def hybrid_ids(weekly: pd.DataFrame, T, frame: pd.DataFrame, cfg: dict) -> pd.Index:
+    """Series for the steady-series hybrid: demand type and volume band at T (data <= T only)."""
+    hy = cfg.get("hybrid") or {}
+    seg = frame.drop_duplicates("unique_id").set_index("unique_id")
+    dt = seg["demand_type"].astype(str)
+    band = volume_band_at_origin(weekly, T, seg.index)
+    return seg.index[dt.isin(hy["demand_types"]).to_numpy() & band.reindex(seg.index).isin(hy["volume_bands"]).to_numpy()]
+
+
+def apply_hybrid(out: pd.DataFrame, weekly: pd.DataFrame, T, frame: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    """p50 = w x engine + (1 - w) x moving_avg_13 for steady high-volume series; p10 / p90 move with p50."""
+    from src.models.baselines import moving_avg
+    hy = cfg["hybrid"]
+    ids = hybrid_ids(weekly, T, frame, cfg)
+    h = max(cfg["features"]["horizons"])
+    ma = moving_avg(weekly[weekly["ds"] <= T], h, hy.get("window", 13)).set_index(["unique_id", "ds"])["forecast"]
+    pick = out["unique_id"].isin(ids).to_numpy()
+    key = pd.MultiIndex.from_frame(out.loc[pick, ["unique_id", "ds"]])
+    new = hy["weight"] * out.loc[pick, "p50"].to_numpy() + (1 - hy["weight"]) * ma.reindex(key).fillna(0).to_numpy()
+    delta = new - out.loc[pick, "p50"].to_numpy()
+    out.loc[pick, "p50"] = new
+    for col in ("p10", "p90"):
+        out.loc[pick, col] = (out.loc[pick, col].to_numpy() + delta).clip(min=0)
+    return out
 
 
 def _frame_at(weekly, T, cfg, cache=None, horizons=None) -> pd.DataFrame:
@@ -114,7 +198,7 @@ def _predict_rows(model: Model, frame: pd.DataFrame, weekly: pd.DataFrame, T, cf
     set_categories(frame, cfg, model.categories)
     scale = frame["scale"].to_numpy(float)
     out = frame[["unique_id", "target_date", "h"]].rename(columns={"target_date": "ds"}).copy()
-    out["p50"] = np.clip(model.boosters["p50"].predict(frame[model.features]), 0, None) * scale * cfg["lgbm"]["bias_multiplier"]
+    out["p50"] = point_raw(model.boosters, frame[model.features]) * scale * cfg["lgbm"]["bias_multiplier"]
     method = method or cfg["intervals"]["method"]
     if method == "quantile_lgbm":
         if "q_lo" not in model.boosters:
@@ -135,6 +219,8 @@ def _predict_rows(model: Model, frame: pd.DataFrame, weekly: pd.DataFrame, T, cf
         if k:
             out[col] = cap_forecasts(out[["unique_id", "ds"]].assign(forecast=out[col]), weekly, T, k)[0]["forecast"].to_numpy()
         out[col] = out[col].clip(lower=0)
+    if (cfg.get("hybrid") or {}).get("enabled"):
+        out = apply_hybrid(out, weekly, T, frame, cfg)
     out["p10"] = np.minimum(out["p10"], out["p50"])  # keep p10 <= p50 <= p90
     out["p90"] = np.maximum(out["p90"], out["p50"])
     return out[["unique_id", "ds", "h", "p50", "p10", "p90"]]
@@ -182,7 +268,7 @@ def _calibrate(cache, weekly, T, cfg) -> pd.DataFrame:
     m = Model(boosters, feats, cats, {}, None, cfg)
     frame = _frame_at(hist, T_cal, cfg, cache)
     set_categories(frame, cfg, cats)
-    p = np.clip(boosters["p50"].predict(frame[feats]), 0, None) * frame["scale"].to_numpy(float) * cfg["lgbm"]["bias_multiplier"]
+    p = point_raw(boosters, frame[feats]) * frame["scale"].to_numpy(float) * cfg["lgbm"]["bias_multiplier"]
     pred = frame[["unique_id", "target_date", "h", "scale"]].rename(columns={"target_date": "ds"}).assign(p50=p)
     act = weekly[(weekly["ds"] > T_cal) & (weekly["ds"] <= T)][["unique_id", "ds", "y"]]
     e = pred.merge(act, on=["unique_id", "ds"])
