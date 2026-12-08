@@ -69,6 +69,24 @@ def source_hash() -> str:
     return h.hexdigest()
 
 
+def config_hash(cfg: dict) -> str:
+    """sha256 of the resolved config (first 16 hex chars). Paths under the project root are made relative
+    first, so the hash is the same on any checkout."""
+    root = str(PROJECT_ROOT)
+
+    def norm(x):
+        if isinstance(x, dict):
+            return {str(k): norm(v) for k, v in x.items()}
+        if isinstance(x, (list, tuple)):
+            return [norm(v) for v in x]
+        if isinstance(x, Path) or (isinstance(x, str) and x.startswith(root)):
+            q = Path(x)
+            return q.relative_to(PROJECT_ROOT).as_posix() if q.is_relative_to(PROJECT_ROOT) else str(q)
+        return x
+
+    return hashlib.sha256(json.dumps(norm(cfg), sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
 # ----------------------------------------------------------------------------- model bundle
 @dataclass
 class Model:
@@ -295,7 +313,8 @@ def train_at(weekly: pd.DataFrame, T, cfg: dict, work_dir=None, methods=None) ->
     hist = weekly[weekly["ds"] <= T]
     boosters, feats, cats, n_rows = _train_boosters(cache, origins, T, cfg, hist, quantiles="quantile_lgbm" in methods)
     conformal = _calibrate(cache, weekly, T, cfg) if "conformal" in methods else None
-    meta = {"version": VERSION, "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+    meta = {"version": VERSION, "config_hash": config_hash(cfg),
+            "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
             "dataset": cfg["dataset"]["name"], "train_end": str(T.date()), "horizons": cfg["features"]["horizons"],
             "n_train_origins": len(origins), "train_rows": n_rows, "interval_methods": methods,
             "default_interval_method": cfg["intervals"]["method"], "source_sha256": source_hash(),

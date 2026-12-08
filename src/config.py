@@ -4,6 +4,7 @@ Every threshold, date and dataset-specific rule lives in YAML so the same code r
     load_config("configs/m5.yaml")          # any dataset
     get_config()                            # VN1 (configs/vn1.yaml), kept for existing code and tests
     get_config({"lgbm": {"use_ids": True}}) # nested overrides on top
+    load_config("configs/vn1.yaml", ENGINE_V1_0)   # VN1 with engine v1.0 (overrides can be a YAML file)
 
 Keys ending in `_dir` and `paths.*` strings are resolved relative to the project root into Paths.
 """
@@ -15,6 +16,7 @@ import yaml
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_DIR = PROJECT_ROOT / "configs"
 DEFAULT_DATASET = CONFIG_DIR / "vn1.yaml"
+ENGINE_V1_0 = CONFIG_DIR / "engine_v1.0.yaml"   # overrides that restore engine v1.0 (no steady-series hybrid)
 
 
 def _merge(base: dict, upd: dict) -> dict:
@@ -44,14 +46,17 @@ def _read(path) -> dict:
     return data
 
 
-def load_config(path=DEFAULT_DATASET, overrides: dict | None = None) -> dict:
-    """defaults.yaml <- dataset yaml <- overrides. Returns a fresh dict (safe to mutate)."""
+def _locate(path) -> Path:
     path = Path(path)
-    if not path.is_absolute() and not path.exists():
-        path = PROJECT_ROOT / path
+    return PROJECT_ROOT / path if not path.is_absolute() and not path.exists() else path
+
+
+def load_config(path=DEFAULT_DATASET, overrides: dict | str | Path | None = None) -> dict:
+    """defaults.yaml <- dataset yaml <- overrides (a dict or a YAML file). Returns a fresh dict (safe to mutate)."""
+    path = _locate(path)
     cfg = _merge(_read(CONFIG_DIR / "defaults.yaml"), _read(path))
     if overrides:
-        _merge(cfg, overrides)
+        _merge(cfg, overrides if isinstance(overrides, dict) else _read(_locate(overrides)))
     cfg = _resolve_paths(cfg)
     cfg["config_path"] = str(path)
     # Sensible derived defaults.
@@ -81,6 +86,6 @@ def _check(cfg: dict) -> None:
         raise ValueError(f"dataset.calendar must be 'us' or 'au', got {cfg['dataset']['calendar']!r}")
 
 
-def get_config(overrides: dict | None = None) -> dict:
+def get_config(overrides: dict | str | Path | None = None) -> dict:
     """VN1 config (configs/vn1.yaml) with optional nested overrides."""
     return load_config(DEFAULT_DATASET, overrides)

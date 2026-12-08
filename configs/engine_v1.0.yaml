@@ -1,0 +1,4 @@
+# Overrides that restore engine v1.0 on top of any dataset config (v1.1 = v1.0 + steady-series hybrid).
+#   load_config("configs/vn1.yaml", "configs/engine_v1.0.yaml")   or   get_config(ENGINE_V1_0)
+hybrid:
+  enabled: false

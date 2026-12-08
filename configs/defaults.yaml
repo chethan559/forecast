@@ -99,6 +99,17 @@ intervals:                 # prediction ranges (p10 / p90), chosen in the interv
   lower: 0.1
   upper: 0.9
 
+# Engine v1.1 (Stage 4, 2026-12-08): steady-series hybrid. For series that are smooth AND in the top 10% by volume
+# at the origin (data <= origin only): p50 = weight x engine + (1 - weight) x moving_avg_<window>; p10 / p90 move
+# by the same amount. Kept on VN1 B-E + M5 F1-F4 (experiments.md, reports/improvement.md).
+# Restore engine v1.0 with configs/engine_v1.0.yaml as overrides.
+hybrid:
+  enabled: true
+  weight: 0.7
+  window: 13
+  demand_types: [smooth]
+  volume_bands: ["top 1%", "top 1-10%"]
+
 final:
   method: lgbm
   baseline: blend_0.25

@@ -8,7 +8,8 @@ run       --candidate NAME: the real engine path (engine.evaluate_fold, conforma
 tune      random search (<= 20 trials) over learning_rate x num_leaves x min_data_in_leaf, rounds by early
           stopping on an inner time split of each fold's training rows; one dataset per fold, reused by trials
 hybrid    steady-series hybrid (smooth + top 10% volume at the origin) on top of a candidate's saved forecasts
-report    one table: change x VN1 mean x M5 mean x coverage, plus per-fold scores -> reports/improvement.md
+
+Candidates: v1.0 = configs/engine_v1.0.yaml overrides (no hybrid); v1.1 = the defaults (hybrid w = 0.7, kept).
 
 Keep rule: a change is kept only if it lowers the mean VN1 score on B-E AND the mean on F1-F4, and the mean
 80% coverage of each dataset stays >= 75%.
@@ -16,7 +17,6 @@ Keep rule: a change is kept only if it lowers the mean VN1 score on B-E AND the 
 import argparse
 import copy
 import gc
-import hashlib
 import itertools
 import json
 import time
@@ -28,7 +28,7 @@ import pandas as pd
 
 from src import engine
 from src.backtest import training_origins
-from src.config import PROJECT_ROOT, get_config, load_config
+from src.config import ENGINE_V1_0, PROJECT_ROOT, _read, get_config, load_config
 from src.evaluation import complete_with_zeros, load_phase0
 from src.final_model import segments_at_origin
 from src.metrics import point_metrics
@@ -78,11 +78,12 @@ def merge(cfg: dict, overrides: dict) -> dict:
 
 # ----------------------------------------------------------------------------- candidates (overrides on top of each config)
 def candidates() -> dict:
-    c = {"v1.0": {}}
+    v10 = _read(ENGINE_V1_0)
+    c = {"v1.0": v10}
     best = OUT / "tune_best.json"
     if best.exists():
         t = json.loads(best.read_text())
-        c["tuned"] = {"lgbm": {"params": t["params"], "early_stopping": EARLY_STOPPING}}
+        c["tuned"] = merge(v10, {"lgbm": {"params": t["params"], "early_stopping": EARLY_STOPPING}})
         c["tuned_seeds5"] = merge(c["tuned"], {"lgbm": {"seeds": [0, 1, 2, 3, 4],
                                                         "params": {"feature_fraction": 0.8, "bagging_fraction": 0.8,
                                                                    "bagging_freq": 1}}})
@@ -91,6 +92,7 @@ def candidates() -> dict:
             c[f"{name}+hybrid_w{w}"] = merge(c[name], {"hybrid": {"enabled": True, "weight": w, "window": 13,
                                                                    "demand_types": ["smooth"],
                                                                    "volume_bands": ["top 1%", "top 1-10%"]}})
+    c["v1.1"] = {}  # the defaults: v1.0 + hybrid w = 0.7, run through the real engine path
     return c
 
 
@@ -135,7 +137,7 @@ def score_fold(fc, act, iv=None) -> dict:
 
 def stage_run(name: str, data=None) -> pd.DataFrame:
     ov = candidates()[name]
-    if (ov.get("hybrid") or {}).get("enabled"):
+    if "+hybrid_w" in name:
         raise SystemExit("hybrid candidates are evaluated with --stage hybrid (post-processing of saved forecasts)")
     data = data or datasets()
     d = OUT / "runs" / name
@@ -150,7 +152,7 @@ def stage_run(name: str, data=None) -> pd.DataFrame:
                 r = engine.evaluate_fold(w, T, cfg, actual=act, work_dir=cfg["paths"]["processed_dir"], baseline=False)
                 r["methods"][cfg["intervals"]["method"]]["forecast"].to_parquet(path, index=False)
                 (d / f"{f}.json").write_text(json.dumps({"seconds": round(time.time() - t0), **{
-                    k: r["model_meta"][k] for k in ("train_rows", "n_train_origins")}}))
+                    k: r["model_meta"].get(k) for k in ("train_rows", "n_train_origins", "version", "config_hash")}}))
                 del r
                 gc.collect()
             iv = pd.read_parquet(path)
@@ -289,8 +291,7 @@ def keep(row, ref) -> bool:
                 and row["VN1 coverage"] >= MIN_COVERAGE and row["M5 coverage"] >= MIN_COVERAGE)
 
 
-def config_hash(cfg: dict) -> str:
-    return hashlib.sha256(json.dumps(json.loads(json.dumps(cfg, default=str)), sort_keys=True).encode()).hexdigest()[:16]
+config_hash = engine.config_hash  # sha256 of the resolved config, first 16 chars (path-independent)
 
 
 def main(argv=None):

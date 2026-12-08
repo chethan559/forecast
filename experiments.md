@@ -401,3 +401,35 @@ M5 sealed weeks were not read.
   - **w = 0.7** is the safer choice on VN1.
   - Not yet adopted in the frozen config. That needs a separate decision, because the M5 gain is mostly a bias
     effect and may overlap with any explicit growth or bias fix.
+
+## 2026-12-08: Engine v1.1 frozen (Stage 4 decision)
+
+**Decision:** keep the steady-series hybrid with w = 0.7.
+- Tuning: no change. It was stopped after 14 trials on VN1 B; the best scored 0.4934 against v1.0's 0.4904.
+- Seed ensemble: not tested.
+- Model and features: unchanged.
+- VN1 Phase 2 and the M5 sealed weeks were not read.
+
+- **Config:** `configs/defaults.yaml` gets
+  `hybrid: {enabled: true, weight: 0.7, window: 13, demand_types: [smooth], volume_bands: ["top 1%", "top 1-10%"]}`.
+  - `configs/engine_v1.0.yaml` (`hybrid: {enabled: false}`) restores v1.0.
+  - `load_config(path, overrides)` now accepts a YAML file as `overrides`; `get_config(ENGINE_V1_0)` gives VN1 + v1.0.
+  - `vn1.yaml` and `m5.yaml` are unchanged.
+- **Config hash:** `engine.config_hash` is the sha256 of the resolved config (first 16 chars), with paths made
+  relative to the repo. `meta.json` stores it next to `version: 1.1.0`.
+  - **v1.1:** VN1 `10e0cb083d8d7ea7`, M5 `9f36a57eb70271a8`.
+  - **v1.0:** VN1 `8df837e2b804ef23`, M5 `f09b3b7d6af31f91`.
+- **Real engine path:** `--stage run --candidate v1.1` matches `v1.0+hybrid_w0.7` exactly on all 8 folds (score,
+  WAPE, bias, coverage, width).
+  - The `v1.0` candidate now loads `engine_v1.0.yaml`, so it stays v1.0 now that the hybrid is on by default.
+
+| candidate | VN1 mean | M5 mean | VN1 cov | M5 cov | B | C | D | E | F1 | F2 | F3 | F4 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| v1.0 | 0.4958 | 0.5230 | 77.3% | 80.9% | 0.4904 | 0.4478 | 0.4739 | 0.5712 | 0.5112 | 0.5712 | 0.4886 | 0.5209 |
+| **v1.1 (engine path)** | **0.4931** | **0.5141** | 77.2% | 80.8% | 0.4903 | 0.4496 | 0.4709 | 0.5617 | 0.5102 | 0.5624 | 0.4807 | 0.5030 |
+
+- **Tests:**
+  - Quick: hybrid on by default, off with `engine_v1.0.yaml`; config hash stable.
+  - Slow: Phase 1 and Phase 2 still reproduce, and the engine path with the v1.0 config gives Phase 1
+    0.5711712612959301.
+- **Report:** `reports/improvement.md`, with the diagnostic, the candidate table and the decision.

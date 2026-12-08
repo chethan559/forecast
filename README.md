@@ -8,6 +8,10 @@ and one-off scored runs on Phase 1 and the sealed Phase 2.
 stockout weeks, so not like-for-like). Summary: `reports/forecast_layer_summary.md`; frozen config and
 evidence: `reports/final_config.md`; full log: `experiments.md`.
 
+**Engine v1.1** (Stage 4, 2026-12-08) = v1.0 + a steady-series hybrid (smooth, top-10%-volume series pulled 30%
+toward moving_avg_13). VN1 backtest B–E 0.4958 → 0.4931, M5 F1–F4 0.5230 → 0.5141, coverage 77.2% / 80.8%.
+Details: `reports/improvement.md`. The Phase 1 / Phase 2 / M5 sealed scores above are v1.0 results.
+
 The raw VN1 CSVs are not in the repo: put them in `data/raw/vn1/` and run `python -m src.run_cleaning`.
 
 ## Run any dataset (one command)
@@ -39,13 +43,19 @@ before the first training origin, and for conformal intervals another 26 weeks b
 In Python:
 
 ```python
-from src.config import load_config
+from src.config import ENGINE_V1_0, load_config
 from src import engine
-cfg = load_config("configs/shopify_example.yaml")
+cfg = load_config("configs/shopify_example.yaml")      # engine v1.1 (defaults)
+cfg_v10 = load_config("configs/vn1.yaml", ENGINE_V1_0) # VN1 with engine v1.0 (same as "configs/engine_v1.0.yaml")
 model_dir = engine.fit(df, cfg)                        # df in the standard schema
 fc = engine.predict(model_dir, df, origin=None, horizon=13)   # unique_id, ds, p50, p10, p90
 res = engine.backtest(df, cfg)                         # folds from the config
 ```
+
+Engine versions: v1.1 is the default (`hybrid` block in `configs/defaults.yaml`). `configs/engine_v1.0.yaml`
+holds the overrides that restore v1.0 (`hybrid: {enabled: false}`). Each artifact's `meta.json` records `version`
+and `config_hash` (sha256 of the resolved config, first 16 chars): VN1 v1.1 `10e0cb083d8d7ea7`, M5 v1.1
+`9f36a57eb70271a8`.
 
 `p50` is the point forecast the VN1 model was optimised for (tweedie, closer to a mean than a strict
 median); `p10` / `p90` bound an 80% interval (method chosen in `reports/intervals.md`).
@@ -125,11 +135,23 @@ and refuse to run twice.
 Result: sealed M5 test 0.452 vs 0.554 for blend_0.25, with the VN1 config untouched. Details and what didn't
 transfer: `reports/generalisation.md`.
 
+## Stage 4: engine v1.1
+
+```bash
+.venv/bin/python -m src.experiment_improve --stage diagnose               # M5 engine vs blend by segment
+.venv/bin/python -m src.experiment_improve --stage run --candidate v1.0   # real engine path, 8 folds (~10 min)
+.venv/bin/python -m src.experiment_improve --stage hybrid --candidate v1.0  # hybrid w 0.5 / 0.7 on saved forecasts
+.venv/bin/python -m src.experiment_improve --stage run --candidate v1.1   # v1.1 defaults through the engine
+```
+
+Folds: VN1 B–E + M5 F1–F4 (VN1 Phase 2 and the M5 sealed weeks are never read). Results: `reports/improvement.md`.
+
 ## Tests
 
 ```bash
-.venv/bin/python -m pytest -q            # ~110 tests, ~4 min
-.venv/bin/python -m pytest -m slow -q    # VN1 regression: Phase 1 0.5712 and Phase 2 0.4879 must reproduce (~6 min)
+.venv/bin/python -m pytest -q            # ~130 tests, ~5 min
+.venv/bin/python -m pytest -m slow -q    # VN1 regression: Phase 1 0.5712 and Phase 2 0.4879 must reproduce, and the
+                                         # engine path with engine_v1.0.yaml must give Phase 1 0.5712 (~8 min)
 ```
 
 The old one-off runners (`src/run_phase1.py`, `src/run_phase2.py`) refuse to run now: their frozen

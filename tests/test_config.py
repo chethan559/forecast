@@ -42,3 +42,22 @@ def test_invalid_configs(override, msg):
 def test_every_shipped_config_loads():
     for p in (ROOT / "configs").glob("*.yaml"):
         load_config(p)
+
+
+def test_hybrid_on_by_default_off_with_engine_v1_0():
+    from src.config import ENGINE_V1_0
+    for ds in ("vn1.yaml", "m5.yaml"):
+        hy = load_config(ROOT / "configs" / ds)["hybrid"]
+        assert hy == {"enabled": True, "weight": 0.7, "window": 13, "demand_types": ["smooth"],
+                      "volume_bands": ["top 1%", "top 1-10%"]}
+        assert load_config(ROOT / "configs" / ds, ENGINE_V1_0)["hybrid"]["enabled"] is False
+        assert load_config(ROOT / "configs" / ds, "configs/engine_v1.0.yaml")["hybrid"]["enabled"] is False
+    assert get_config(ENGINE_V1_0)["hybrid"]["enabled"] is False
+
+
+def test_config_hash_is_stable_and_tracks_the_engine_version():
+    from src.config import ENGINE_V1_0
+    from src.engine import config_hash
+    a, b = config_hash(get_config()), config_hash(get_config())
+    assert a == b and len(a) == 16
+    assert config_hash(get_config(ENGINE_V1_0)) != a
